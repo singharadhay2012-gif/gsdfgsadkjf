@@ -1,127 +1,102 @@
-
-name: TECH Decode Cloud PC - Windows 11 ARM64
+name: INFINITE RDP
 
 on:
   workflow_dispatch:
-    inputs:
-      session_minutes:
-        description: "Session duration (15-300 minutes)"
-        required: true
-        default: "120"
-        type: string
-
-permissions:
-  contents: read
-
-concurrency:
-  group: techdecode-cloud-pc
-  cancel-in-progress: false
 
 jobs:
-  desktop:
-    runs-on: windows-11-arm
-    timeout-minutes: 360
-
-    defaults:
-      run:
-        shell: pwsh
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 3600
 
     steps:
-      - name: Checkout project
-        uses: actions/checkout@v4
-
-      - name: Validate settings and scripts
-        env:
-          MINUTES: ${{ inputs.session_minutes }}
-          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
-          RD_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
+      - name: Configure RDP
         run: |
-          $minutes = 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -Force
 
-          if (-not [int]::TryParse($env:MINUTES, [ref]$minutes) -or
-              $minutes -lt 15 -or $minutes -gt 300) {
-            throw "Session duration must be between 15 and 300 minutes."
-          }
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 1 -Force
 
-          if ([string]::IsNullOrWhiteSpace($env:TS_KEY)) {
-            throw "Add TAILSCALE_AUTH_KEY to repository secrets."
-          }
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Restart-Service -Name TermService -Force
 
-          if ([string]::IsNullOrWhiteSpace($env:RD_PASSWORD) -or
-              $env:RD_PASSWORD.Length -lt 12 -or
-              $env:RD_PASSWORD -match '[\r\n]') {
-            throw "Add a valid RUSTDESK_PASSWORD (minimum 12 characters)."
-          }
+      - name: Configure Runner Admin Password
+        run: |
+          $password = ConvertTo-SecureString "P@ssw0rd!" -AsPlainText -Force
+          Set-LocalUser -Name "runneradmin" -Password $password
 
-          Get-ChildItem scripts,desktop -Filter *.ps1 -Recurse |
-            ForEach-Object {
-              $tokens = $null
-              $errors = $null
+      - name: Install Tailscale
+        run: |
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installer = "$env:TEMP\tailscale.msi"
 
-              [System.Management.Automation.Language.Parser]::ParseFile(
-                $_.FullName,
-                [ref]$tokens,
-                [ref]$errors
-              ) | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile $installer
 
-              if ($errors.Count) {
-                throw ($errors | Out-String)
-              }
+          Start-Process msiexec.exe `
+            -ArgumentList "/i", "`"$installer`"", "/quiet", "/norestart" `
+            -Wait
+
+          Remove-Item $installer -Force
+
+      - name: Connect Tailscale
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          & $tailscale up `
+            --authkey="$env:TAILSCALE_AUTH_KEY" `
+            --hostname="infinite-rdp-$env:GITHUB_RUN_ID"
+
+          $tsIP = $null
+
+          for ($i = 1; $i -le 12; $i++) {
+            Start-Sleep -Seconds 5
+            $tsIP = (& $tailscale ip -4 2>$null | Select-Object -First 1).Trim()
+
+            if ($tsIP) {
+              break
             }
-
-      - name: Install desktop experience
-        timeout-minutes: 8
-        run: .\scripts\Install-Desktop.ps1
-
-      - name: Connect Tailscale and RustDesk
-        timeout-minutes: 20
-        env:
-          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
-          RD_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
-          GH_TOKEN: ${{ github.token }}
-        run: .\scripts\Setup-Remote.ps1
-
-      - name: Session - connect now
-        env:
-          MINUTES: ${{ inputs.session_minutes }}
-        run: |
-          Write-Host "TECH Decode Cloud PC - Windows 11 ARM64"
-          Write-Host "RustDesk direct address: $env:TAILSCALE_IP`:21118"
-          Write-Host "Use your configured RustDesk password."
-          Write-Host "Open TECH Decode Launcher on the remote desktop."
-
-          $end = (Get-Date).AddMinutes([int]$env:MINUTES)
-
-          while ((Get-Date) -lt $end) {
-            $remaining = [math]::Ceiling(
-              ($end - (Get-Date)).TotalMinutes
-            )
-
-            Write-Host "Session remaining: $remaining minutes."
-            Write-Host "Download your files before the session ends."
-
-            Start-Sleep -Seconds (
-              [math]::Min(
-                60,
-                [math]::Max(1, ($end - (Get-Date)).TotalSeconds)
-              )
-            )
           }
 
-      - name: Disconnect and clean up
-        if: always()
-        run: |
-          Stop-Service RustDesk -Force -ErrorAction SilentlyContinue
-
-          $ts = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
-
-          if (Test-Path $ts) {
-            & $ts logout
+          if (-not $tsIP) {
+            Write-Error "Tailscale IP was not assigned."
+            exit 1
           }
 
-          Unregister-ScheduledTask `
-            -TaskName TechDecodeWelcome `
-            -Confirm:$false `
-            -ErrorAction SilentlyContinue
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
 
-          Write-Host "Session ended. Hosted runner is temporary."
+      - name: Verify RDP
+        run: |
+          Write-Host "Testing RDP on $env:TAILSCALE_IP..."
+
+          $result = Test-NetConnection `
+            -ComputerName $env:TAILSCALE_IP `
+            -Port 3389 `
+            -InformationLevel Quiet
+
+          if (-not $result) {
+            Write-Error "RDP port 3389 is not reachable."
+            exit 1
+          }
+
+          Write-Host "RDP connection is ready."
+
+      - name: Show RDP Details
+        run: |
+          Write-Host ""
+          Write-Host "========================================"
+          Write-Host "       INFINITE RDP - TAILSCALE"
+          Write-Host "========================================"
+          Write-Host "Address  : $env:TAILSCALE_IP"
+          Write-Host "Username : runneradmin"
+          Write-Host "Password : P@ssw0rd!"
+          Write-Host "========================================"
+          Write-Host ""
+
+      - name: Keep RDP Alive
+        run: |
+          while ($true) {
+            Write-Host "[$(Get-Date)] INFINITE RDP is active..."
+            Start-Sleep -Seconds 300
+          }
