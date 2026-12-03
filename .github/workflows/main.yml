@@ -21,8 +21,10 @@ jobs:
           Restart-Service -Name TermService -Force
 
       - name: Configure Runner Admin Password
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          $password = ConvertTo-SecureString "P@ssw0rd!" -AsPlainText -Force
+          $password = ConvertTo-SecureString "$env:RDP_PASSWORD" -AsPlainText -Force
           Set-LocalUser -Name "runneradmin" -Password $password
 
       - name: Install Tailscale
@@ -90,7 +92,7 @@ jobs:
           Write-Host "========================================"
           Write-Host "Address  : $env:TAILSCALE_IP"
           Write-Host "Username : runneradmin"
-          Write-Host "Password : P@ssw0rd!"
+          Write-Host "Password : (jo tumne RDP_PASSWORD secret mein rakha hai)"
           Write-Host "========================================"
           Write-Host ""
 
