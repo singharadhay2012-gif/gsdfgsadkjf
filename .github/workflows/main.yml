@@ -1,0 +1,127 @@
+
+name: TECH Decode Cloud PC - Windows 11 ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_minutes:
+        description: "Session duration (15-300 minutes)"
+        required: true
+        default: "120"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: techdecode-cloud-pc
+  cancel-in-progress: false
+
+jobs:
+  desktop:
+    runs-on: windows-11-arm
+    timeout-minutes: 360
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Validate settings and scripts
+        env:
+          MINUTES: ${{ inputs.session_minutes }}
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          RD_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
+        run: |
+          $minutes = 0
+
+          if (-not [int]::TryParse($env:MINUTES, [ref]$minutes) -or
+              $minutes -lt 15 -or $minutes -gt 300) {
+            throw "Session duration must be between 15 and 300 minutes."
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:TS_KEY)) {
+            throw "Add TAILSCALE_AUTH_KEY to repository secrets."
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:RD_PASSWORD) -or
+              $env:RD_PASSWORD.Length -lt 12 -or
+              $env:RD_PASSWORD -match '[\r\n]') {
+            throw "Add a valid RUSTDESK_PASSWORD (minimum 12 characters)."
+          }
+
+          Get-ChildItem scripts,desktop -Filter *.ps1 -Recurse |
+            ForEach-Object {
+              $tokens = $null
+              $errors = $null
+
+              [System.Management.Automation.Language.Parser]::ParseFile(
+                $_.FullName,
+                [ref]$tokens,
+                [ref]$errors
+              ) | Out-Null
+
+              if ($errors.Count) {
+                throw ($errors | Out-String)
+              }
+            }
+
+      - name: Install desktop experience
+        timeout-minutes: 8
+        run: .\scripts\Install-Desktop.ps1
+
+      - name: Connect Tailscale and RustDesk
+        timeout-minutes: 20
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          RD_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: .\scripts\Setup-Remote.ps1
+
+      - name: Session - connect now
+        env:
+          MINUTES: ${{ inputs.session_minutes }}
+        run: |
+          Write-Host "TECH Decode Cloud PC - Windows 11 ARM64"
+          Write-Host "RustDesk direct address: $env:TAILSCALE_IP`:21118"
+          Write-Host "Use your configured RustDesk password."
+          Write-Host "Open TECH Decode Launcher on the remote desktop."
+
+          $end = (Get-Date).AddMinutes([int]$env:MINUTES)
+
+          while ((Get-Date) -lt $end) {
+            $remaining = [math]::Ceiling(
+              ($end - (Get-Date)).TotalMinutes
+            )
+
+            Write-Host "Session remaining: $remaining minutes."
+            Write-Host "Download your files before the session ends."
+
+            Start-Sleep -Seconds (
+              [math]::Min(
+                60,
+                [math]::Max(1, ($end - (Get-Date)).TotalSeconds)
+              )
+            )
+          }
+
+      - name: Disconnect and clean up
+        if: always()
+        run: |
+          Stop-Service RustDesk -Force -ErrorAction SilentlyContinue
+
+          $ts = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+
+          if (Test-Path $ts) {
+            & $ts logout
+          }
+
+          Unregister-ScheduledTask `
+            -TaskName TechDecodeWelcome `
+            -Confirm:$false `
+            -ErrorAction SilentlyContinue
+
+          Write-Host "Session ended. Hosted runner is temporary."
